@@ -1,126 +1,109 @@
-import streamlit as st
-import pdfplumber
+import re
+from pathlib import Path
+
 import docx2txt
+import pdfplumber
+import streamlit as st
 from joblib import load
-import nltk, re
 from nltk.corpus import stopwords
 from nltk.stem import WordNetLemmatizer
 
-# ─── NLTK SETUP ────────────────────────────────────────────────────────────────
-nltk.download('punkt', quiet=True)
-nltk.download('stopwords', quiet=True)
-nltk.download('wordnet', quiet=True)
-stop_words = set(stopwords.words('english'))
-lemmatizer = WordNetLemmatizer()
+MODEL_DIR = Path(__file__).resolve().parent / "models"
+MODEL_FILES = {
+    "SVM": "svm_model.pkl",
+    "Decision Tree": "decision_tree_model.pkl",
+    "AdaBoost": "adaboost_model.pkl",
+}
+LABELS = {0: "Human-written", 1: "AI-written"}
 
-def clean_text(text: str) -> str:
-    """Lowercase, strip numbers/punctuation."""
-    text = text.lower()
-    text = re.sub(r'\d+', '', text)
-    text = re.sub(r'\w*\d\w*', '', text)
-    text = re.sub(r'[^\w\s]', '', text)
-    return text
 
 def preprocess_text(text: str) -> str:
-    """Clean, tokenize, remove stopwords, lemmatize."""
-    text = clean_text(text)
-    tokens = [t for t in text.split() if len(t) > 1 and t not in stop_words]
-    return " ".join(lemmatizer.lemmatize(t) for t in tokens)
+    text = re.sub(r"\d+", "", text.lower())
+    text = re.sub(r"[^\w\s]", "", text)
+    ignored_words = set(stopwords.words("english"))
+    lemmatizer = WordNetLemmatizer()
+    return " ".join(
+        lemmatizer.lemmatize(token)
+        for token in text.split()
+        if len(token) > 1 and token not in ignored_words
+    )
+
 
 @st.cache_resource
-def load_models():
-    """Load vectorizer + all three classifiers."""
-    vect = load("models/tfidf_vectorizer.pkl")
-    svm  = load("models/svm_model.pkl")
-    dt   = load("models/decision_tree_model.pkl")
-    ada  = load("models/adaboost_model.pkl")
-    return vect, {
-        "SVM": svm,
-        "Decision Tree": dt,
-        "Adaboost": ada
-    }
+def load_model(choice: str):
+    # Each shipped pipeline already includes its own TF-IDF vectorizer.
+    return load(MODEL_DIR / MODEL_FILES[choice])
 
-vectorizer, models = load_models()
 
-st.title("🤖 AI vs Human Text Detector")
+def extract_text(upload) -> str:
+    upload.seek(0)
+    suffix = Path(upload.name).suffix.lower()
+    if suffix == ".pdf":
+        with pdfplumber.open(upload) as pdf:
+            return "\n".join(page.extract_text() or "" for page in pdf.pages)
+    if suffix == ".docx":
+        return docx2txt.process(upload)
+    if suffix == ".txt":
+        return upload.read().decode("utf-8-sig")
+    raise ValueError("Unsupported document type")
 
-# --- user input ---
-txt = st.text_area("Paste your text here:")
-f   = st.file_uploader("…or upload a PDF, DOCX, or TXT", type=["pdf","docx","txt"])
 
-def extract_text(file) -> str:
-    """Turn uploaded file into one big string."""
-    try:
-        name = file.name.lower()
-        if name.endswith(".pdf"):
-            with pdfplumber.open(file) as pdf:
-                text = "\n".join(p.extract_text() or "" for p in pdf.pages)
-                return str(text) if text else ""
-        if name.endswith(".docx"):
-            file.seek(0)  # Reset file pointer
-            text = docx2txt.process(file)
-            return str(text) if text else ""
-        if name.endswith(".txt"):
-            file.seek(0)  # Reset file pointer
-            text = file.read().decode("utf-8")
-            return str(text) if text else ""
-        return ""
-    except Exception as e:
-        st.error(f"Error extracting text from file: {e}")
-        return ""
+def main() -> None:
+    st.title("AI vs Human Text Detector")
+    pasted = st.text_area("Paste your text")
+    upload = st.file_uploader("Or upload a PDF, DOCX, or TXT", type=["pdf", "docx", "txt"])
+    choice = st.selectbox("Choose a model", list(MODEL_FILES))
 
-# decide which to use
-content = txt or (extract_text(f) if f else "")
-if not isinstance(content, str):
-    content = str(content) if content else ""
+    if not st.button("Predict"):
+        return
 
-if not content or not content.strip():
-    st.info("Please paste some text or upload a file above.")
-    st.stop()
-
-# model selector + predict
-choice = st.selectbox("Choose a model", list(models.keys()))
-if st.button("Predict"):
-    # Ensure content is a string
-    if not isinstance(content, str):
-        st.error(f"Content is not a string. Type: {type(content)}")
-        st.stop()
-    
-    cleaned = preprocess_text(content)
-    
-    # Check if cleaned is a string and not empty
-    if not isinstance(cleaned, str):
-        st.error(f"Preprocessing did not return a string. Type: {type(cleaned)}")
-        st.stop()
-    
-    if not cleaned or not cleaned.strip():
-        st.error("Nothing left after preprocessing → try different text.")
-        st.stop()
-
-    # Debug: show the cleaned text length and first few characters
-    st.write(f"Debug: Cleaned text length: {len(cleaned)}")
-    st.write(f"Debug: First 50 chars: {cleaned[:50]}")
-
-    clf   = models[choice]
-    try:
-        pred  = clf.predict([cleaned])[0]
-    except Exception as e:
-        st.error(f"Prediction error: {e}")
-        st.error(f"Cleaned text type: {type(cleaned)}")
-        st.error(f"Cleaned text value: {repr(cleaned)}")
-        st.stop()
-
-    st.subheader("Prediction:")
-    st.write("🧠 **AI-Written**" if pred == 1 else "👤 **Human-Written**")
-
-    # show confidence if available
-    if hasattr(clf, "predict_proba"):
+    if pasted.strip():
+        content = pasted
+    elif upload is not None:
         try:
-            p = clf.predict_proba([cleaned])[0]
-            st.write(f"**Confidence:** {max(p):.2%}")
-            st.write(f"Human: {p[0]:.2%}   AI: {p[1]:.2%}")
-        except Exception as e:
-            st.write(f"Probability error: {e}")
+            content = extract_text(upload)
+        except Exception:
+            st.error("Could not read the document. Try another file or paste the text.")
+            return
+    else:
+        content = ""
 
-    with st.expander("Show preprocessed text"):
-        st.write(cleaned)
+    if not content.strip():
+        st.info("Paste text or upload a document containing selectable text.")
+        return
+
+    try:
+        cleaned = preprocess_text(content)
+    except LookupError:
+        st.error("Language data is missing. Follow the NLTK setup step in the README.")
+        return
+
+    if not cleaned:
+        st.info("Try a longer sample with more words.")
+        return
+
+    try:
+        model = load_model(choice)
+        label = LABELS[model.predict([cleaned])[0]]
+    except Exception:
+        st.error("Prediction failed. Try again or select another model.")
+        return
+
+    st.subheader("Prediction")
+    st.write(label)
+
+    if hasattr(model, "predict_proba"):
+        try:
+            probabilities = model.predict_proba([cleaned])[0]
+            scores = [
+                f"{LABELS[class_id]}: {score:.1%}"
+                for class_id, score in zip(model.classes_, probabilities, strict=True)
+            ]
+        except Exception:
+            st.info("Model scores are unavailable for this prediction.")
+        else:
+            st.caption("Model scores · " + " · ".join(scores))
+
+
+if __name__ == "__main__":
+    main()
